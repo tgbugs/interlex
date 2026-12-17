@@ -195,6 +195,8 @@ bash -c 'source /var/lib/interlex/workflow-funs-ilx.sh && docker-run-ilx-server'
 #+begin_src bash :var orch=t :noweb yes
 docker run --network host --rm --entrypoint /usr/bin/curl tgbugs/musl:interlex --connect-timeout 2 --max-time 5 http://<<&profile-hostname()>>
 docker run --network host --rm --entrypoint /usr/bin/curl tgbugs/musl:interlex --connect-timeout 2 --max-time 5 https://<<&profile-hostname()>>
+[ -z "<<&profile-ui-hostname()>>" ] || docker run --network host --rm --entrypoint /usr/bin/curl tgbugs/musl:interlex --connect-timeout 2 --max-time 5 http://<<&profile-ui-hostname()>>
+[ -z "<<&profile-ui-hostname()>>" ] || docker run --network host --rm --entrypoint /usr/bin/curl tgbugs/musl:interlex --connect-timeout 2 --max-time 5 https://<<&profile-ui-hostname()>>
 #+end_src
 
 #+name: &ilx-setup-9-host
@@ -346,6 +348,8 @@ If you need secrets to be different per instance move the variable into the sect
 : localhost
 #+name: &profile-ssh-host
 :
+#+name: &profile-ui-hostname
+:
 
 sandbox
 #+name: &cfg-real-frag-prefix
@@ -405,6 +409,8 @@ admin
 #+name: &profile-hostname
 :
 #+name: &profile-ssh-host
+:
+#+name: &profile-ui-hostname
 :
 
 sandbox
@@ -466,6 +472,8 @@ admin
 :
 #+name: &profile-ssh-host
 :
+#+name: &profile-ui-hostname
+:
 
 sandbox
 #+name: &cfg-real-frag-prefix
@@ -525,6 +533,8 @@ admin
 #+name: &profile-hostname
 :
 #+name: &profile-ssh-host
+:
+#+name: &profile-ui-hostname
 :
 
 sandbox
@@ -701,6 +711,177 @@ server {
 }
 #+end_src
 
+** nginx ui
+The interlex ui (https://github.com/MetaCell/interlex) is built into the
+=tgbugs/musl:interlex= image at =/usr/share/interlex-ui= and is served
+by the same nginx as the api, on its own server name. It cannot share
+the api host because the ui routes live at the root (e.g. =/login=,
+=/organizations=) where the api has =/<group>=.
+
+Set =&profile-ui-hostname= in the [[*variables]] for the profile to enable
+it, leave it empty to deploy the api alone. The ui host needs its own
+dns record pointing at the profile host.
+
+Requests the ui makes for api resources go to the local gunicorn
+socket with =Host= set to =&profile-hostname=, so the api builds the
+same urls (orcid redirect, email links, =Location= headers) that it
+would if the request had been made to the api host directly. The
+locations are kept in sync with =nginx/default.conf= in the ui repo
+minus the cors headers, which are not needed because the ui calls
+these same origin.
+
+#+name: &nginx-ui-proxy-api
+#+begin_src nginx :noweb yes
+proxy_pass http://interlex-ui-api;
+proxy_redirect off;
+proxy_set_header Host <<&profile-hostname()>>;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Host <<&profile-hostname()>>;
+proxy_set_header X-Forwarded-Proto $scheme;
+#+end_src
+
+#+name: &nginx-ui-host-conf
+#+begin_src nginx :noweb yes :tangle (if (member (org-babel-ref-resolve "&profile-ui-hostname") '(nil "")) "no" (cff "interlex-ui.conf"))
+upstream interlex-ui-api {
+	server unix:/run/interlex/socket;
+}
+
+server {
+	listen 80;
+	listen [::]:80;
+	server_name <<&profile-ui-hostname()>>;
+
+	access_log /var/log/nginx/<<&profile-ui-hostname()>>.access_log main;
+	error_log /var/log/nginx/<<&profile-ui-hostname()>>.error_log;
+
+	return 301 https://$server_name$request_uri;
+}
+
+server {
+	listen 443 ssl;
+	listen [::]:443 ssl;
+	server_name <<&profile-ui-hostname()>>;
+
+	ssl_certificate /etc/letsencrypt/live/<<&profile-ui-hostname()>>/fullchain.pem;
+	ssl_certificate_key /etc/letsencrypt/live/<<&profile-ui-hostname()>>/privkey.pem;
+
+	access_log /var/log/nginx/<<&profile-ui-hostname()>>.ssl_access_log main;
+	error_log /var/log/nginx/<<&profile-ui-hostname()>>.ssl_error_log;
+
+	root /usr/share/interlex-ui;
+	client_max_body_size 10m;
+
+	location / {
+		try_files $uri /index.html;
+	}
+
+	# the image does not ship the neurdf snapshot so this 404s and the
+	# ui reads the ontology from the api instead, it must not fall
+	# through to index.html because the ui would read that as data
+	location ^~ /data/ {
+		try_files $uri =404;
+		types { }
+		default_type application/ld+json;
+	}
+
+	# runtime config that may be edited in place so never cache it
+	location ^~ /config/ {
+		try_files $uri =404;
+		types { }
+		default_type application/json;
+		add_header Cache-Control "no-cache" always;
+	}
+
+	# the key is added here so that it is never in the image or the browser
+	# the glob include means a missing secrets file only breaks search
+	# a variable in proxy_pass defers dns resolution to request time so
+	# nginx and thus the api can start when api.scicrunch.io cannot be resolved
+	location = /api/elasticsearch {
+		set $scicrunch_api_key "";
+		include /etc/nginx/interlex-ui-secrets[.]conf;
+		proxy_pass https://api.scicrunch.io/elastic/v1/Interlex_pr/_search?apikey=$scicrunch_api_key;
+		proxy_ssl_server_name on;
+		proxy_set_header Host api.scicrunch.io;
+		proxy_set_header X-Real-IP $remote_addr;
+		proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+		proxy_set_header X-Forwarded-Proto $scheme;
+		proxy_set_header Content-Type application/json;
+	}
+
+	# regex locations match in order, keep the order from the ui repo
+
+	location ~ ^/u/ops/ {
+		<<&nginx-ui-proxy-api>>
+	}
+
+	# fetch follows a 303 without exposing its Location which the ui needs
+	location ~ ^/[^/]+/priv/(entity|pull)-new$ {
+		<<&nginx-ui-proxy-api>>
+		proxy_set_header Content-Type application/json;
+		proxy_intercept_errors on;
+		error_page 303 = @redirect_as_json;
+	}
+
+	location ~ ^/[^/]+/priv/ {
+		<<&nginx-ui-proxy-api>>
+	}
+
+	# unproxied every probe would read as 200 from index.html i.e. mapped
+	location ~ ^/[^/]+/uris/.+ {
+		<<&nginx-ui-proxy-api>>
+	}
+
+	location ~ ^/[^/]+/[A-Za-z][A-Za-z0-9.-]*_[^/]*\.(html|ttl|jsonld|n3|owl|csv)$ {
+		<<&nginx-ui-proxy-api>>
+	}
+
+	location ~ ^/[^/]+/(ilx|tmp)_[^/]+$ {
+		<<&nginx-ui-proxy-api>>
+		proxy_set_header Content-Type application/json;
+	}
+
+	location ~ ^/[^/]+/ontologies/uris/.*\.(html|jsonld)$ {
+		<<&nginx-ui-proxy-api>>
+	}
+
+	location ~ ^/[^/]+/ontologies/uris/.*/spec$ {
+		<<&nginx-ui-proxy-api>>
+		proxy_intercept_errors on;
+		error_page 303 = @redirect_as_json;
+	}
+
+	location ~ ^/[^/]+/[^/]+/versions(/[^/]+)?$ {
+		<<&nginx-ui-proxy-api>>
+	}
+
+	location ~ ^/[^/]+/pulls(/.*)?$ {
+		<<&nginx-ui-proxy-api>>
+	}
+
+	location ~ ^/[^/]+/(ontologies|curies|contributions)$ {
+		<<&nginx-ui-proxy-api>>
+	}
+
+	location ~ ^/[^/]+/query/transitive/ {
+		<<&nginx-ui-proxy-api>>
+	}
+
+	location @redirect_as_json {
+		internal;
+		default_type application/json;
+		add_header X-Redirect-Location $upstream_http_location always;
+		return 200 '{"location":"$upstream_http_location"}';
+	}
+}
+#+end_src
+
+The scicrunch api key used for ui search, see [[*secrets]] for how the
+other secrets are handled.
+#+begin_src nginx :tangle (if (or (member (org-babel-ref-resolve "&profile-ui-hostname") '(nil "")) (file-exists-p (cff "interlex-ui-secrets.conf"))) "no" (cff "interlex-ui-secrets.conf")) :tangle-mode (or #o600)
+set $scicrunch_api_key "TODO";
+#+end_src
+
 ** conf.d server
 #+begin_src sh :tangle (cff "server-confd") :noweb yes
 LOG_LEVEL=info
@@ -798,6 +979,7 @@ auth-variables: &<<&config-profile()>>
     - localhost
     - interlex.dev.metacell.us
     - frontend.olympiangods.org
+    - <<&profile-ui-hostname()>>
   existing-user-map:
   # elasticsearch stuff
   es-bulk-max-bytes:
@@ -1194,5 +1376,6 @@ function docker-run-ilx-certbot () {
 _cid=$(docker ps -qf ancestor=tgbugs/musl:interlex)
 [ -n "${_cid}" ] || { echo interlex container with nginx not running; return 1; }
 docker exec ${_cid} /etc/entrypoints/certbot.sh <<&profile-hostname()>>
+[ -z "<<&profile-ui-hostname()>>" ] || docker exec ${_cid} /etc/entrypoints/certbot.sh <<&profile-ui-hostname()>>
 }
 #+end_src
